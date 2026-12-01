@@ -29,6 +29,7 @@
 #include <linux/vmalloc.h>
 #include <linux/sysfs.h>
 #include <linux/kthread.h>
+#include <linux/sched.h>
 
 #include "arlink_core.h"
 
@@ -54,8 +55,11 @@
 
 #define RX_BUF_SIZE         (256 * BLOCK)       /* REG_RX_BLOCKS is one byte */
 #define RX_READ_MAX         0x10000             /* per transfer, as stock reads */
-#define POLL_MS             100                 /* a missed interrupt costs at most this; stock
-                                                 * never polls, and polling more often disturbs the chip */
+#define POLL_MS             20                  /* a missed interrupt costs at most this; stock
+                                                 * never polls. The poll only runs while a writer
+                                                 * is actually waiting for room, so it costs
+                                                 * nothing in steady state; if the chip proves
+                                                 * sensitive to it, this hunk reverts alone */
 
 static bool sdio_debug;
 module_param(sdio_debug, bool, 0644);
@@ -108,7 +112,17 @@ static ssize_t trace_read(struct file *f, struct kobject *k, struct bin_attribut
 	size_t total = sizeof(u32) + TRACE_N * sizeof(struct trace_rec);
 	unsigned long fl;
 	u32 n, start;
-	size_t i;
+	/*
+	 * Copy in chunks: the old code held trace_lock across a byte-by-byte
+	 * copy of up to 512 KiB, stalling the IRQ path's trace() for the
+	 * whole of it (and, under PREEMPT_RT, holding a sleeping lock
+	 * across it). The count/window snapshot is taken once, under lock,
+	 * before the loop, so the header and the records agree; each
+	 * chunk then only holds the lock for its own 1 KiB copy. A slot
+	 * the writer overwrites mid-read shows up as a torn record at a
+	 * chunk boundary, which is acceptable for a debug trace.
+	 */
+	size_t done = 0;
 
 	if (!trace_ring || off >= total)
 		return 0;
@@ -117,21 +131,29 @@ static ssize_t trace_read(struct file *f, struct kobject *k, struct bin_attribut
 	spin_lock_irqsave(&trace_lock, fl);
 	n = min_t(u32, trace_pos, TRACE_N);
 	start = trace_pos - n;
-	for (i = 0; i < count; i++) {
-		loff_t o = off + i;
-		u8 v;
-
-		if (o < sizeof(u32)) {
-			v = ((u8 *)&n)[o];
-		} else {
-			size_t r = (o - sizeof(u32)) / sizeof(struct trace_rec);
-			size_t b = (o - sizeof(u32)) % sizeof(struct trace_rec);
-
-			v = r < n ? ((u8 *)&trace_ring[(start + r) % TRACE_N])[b] : 0;
-		}
-		buf[i] = v;
-	}
 	spin_unlock_irqrestore(&trace_lock, fl);
+	while (done < count) {
+		size_t chunk = min_t(size_t, count - done, 1024);
+		size_t i;
+
+		spin_lock_irqsave(&trace_lock, fl);
+		for (i = 0; i < chunk; i++) {
+			loff_t o = off + done + i;
+			u8 v;
+
+			if (o < sizeof(u32)) {
+				v = ((u8 *)&n)[o];
+			} else {
+				size_t r = (o - sizeof(u32)) / sizeof(struct trace_rec);
+				size_t b = (o - sizeof(u32)) % sizeof(struct trace_rec);
+
+				v = r < n ? ((u8 *)&trace_ring[(start + r) % TRACE_N])[b] : 0;
+			}
+			buf[done + i] = v;
+		}
+		spin_unlock_irqrestore(&trace_lock, fl);
+		done += chunk;
+	}
 	return count;
 }
 static BIN_ATTR(arlink_trace, 0444, trace_read, NULL, sizeof(u32) + TRACE_N * sizeof(struct trace_rec));
@@ -429,6 +451,24 @@ static int probe_running(struct sdio_func *func)
 		kfree(s);
 		return -ENOMEM;
 	}
+	/*
+	 * The IRQ only notes rx_len; this thread does the SDIO transfer.
+	 * SCHED_OTHER here is a priority inversion: the IRQ thread wakes a
+	 * thread any FIFO userspace thread can preempt for a whole burst.
+	 * sched_set_fifo() is the kernel-blessed helper for this
+	 * (kernel/sched/syscalls.c: "Use sched_set_fifo(), read its
+	 * comment"); it sets FIFO at MAX_RT_PRIO/2 = 50, matching the
+	 * kernel IRQ-thread priority (irq_thread() calls sched_set_fifo()
+	 * on itself). Note: sched_setscheduler() itself is NOT exported
+	 * in 6.18, so do not call it from a module. FIFO 50 is also the
+	 * watchdog keepalive worker's priority, not above it — the
+	 * safety bound is elsewhere: this thread blocks on rx_wait and
+	 * on sdio_claim_host every iteration and its per-wakeup work is
+	 * one bounded burst (at most 256 blocks), so it cannot starve
+	 * the watchdog or the IRQ threads, and lockup detection itself
+	 * is hrtimer/NMI-driven, not scheduler-driven.
+	 */
+	sched_set_fifo(s->rx_task);
 	d = arlink_alloc(&func->dev, &sdio_bus, s);
 	if (!d) {
 		kthread_stop(s->rx_task);
