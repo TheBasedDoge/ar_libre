@@ -133,7 +133,7 @@ static pthread_t rd_thread, hb_thread;
 static int hb_started;                   // hb_thread exists, to be joined
 #define RD_BUF_SIZE (1 << 18)
 static uint8_t *rd_buf;                  // the reader's, freed once it is joined
-static pthread_mutex_t tx_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t tx_lock;                    // (priority-inheriting: rt_mutex_init, at load)
 
 // Requests waiting for their reply. A socket operation is also matched by
 // (op, slot, port), in case its reply comes back without the msgid: to the
@@ -153,7 +153,7 @@ struct pending {
 static struct pending pend[MAX_PENDING];
 static uint32_t next_id = 1;
 static uint64_t next_seq;
-static pthread_mutex_t st_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t st_lock;                    // (the same)
 static pthread_cond_t st_cond;                     // (on the monotonic clock: mono_cond_init, at load)
 // The timed waits run on the monotonic clock. On the wall clock, which is set
 // while running (the boxes have no clock battery: time comes later from a
@@ -166,7 +166,25 @@ static void mono_cond_init(pthread_cond_t *c) {
     pthread_cond_init(c, &a);
     pthread_condattr_destroy(&a);
 }
-__attribute__((constructor)) static void st_cond_init(void) { mono_cond_init(&st_cond); }
+// tx_lock is held for a whole write to the device, st_lock around every request
+// and reply, by whichever thread is asking: a telemetry thread at normal
+// priority as much as the real-time one with a slice of video. Preempted while
+// holding one, it kept the video waiting until the scheduler came back to it.
+// Inheriting, it runs at the waiter's priority until it lets go. Where the
+// kernel or the C library has no such mutex, a plain one.
+static void rt_mutex_init(pthread_mutex_t *m) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    int r = pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+    if (!r) r = pthread_mutex_init(m, &a);
+    if (r) pthread_mutex_init(m, NULL);
+    pthread_mutexattr_destroy(&a);
+}
+__attribute__((constructor)) static void sync_init(void) {
+    mono_cond_init(&st_cond);
+    rt_mutex_init(&tx_lock);
+    rt_mutex_init(&st_lock);
+}
 static int hello_seen;
 
 // Open sockets, each with a ring for the data the chip pushes.
