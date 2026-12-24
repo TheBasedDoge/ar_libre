@@ -159,31 +159,45 @@ static pthread_cond_t st_cond;                     // (on the monotonic clock: m
 // while running (the boxes have no clock battery: time comes later from a
 // phone, GPS or the network), a 2 s wait for the radio lasted as long as the
 // clock was set back, or ended at once when it was set forward.
-static void mono_cond_init(pthread_cond_t *c) {
+// 0, or why there is no such condition variable. None is made then: the
+// deadlines are the monotonic clock's, and on a wall-clock one a wait would end
+// at once or not for years.
+static int mono_cond_init(pthread_cond_t *c) {
     pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(c, &a);
+    int r = pthread_condattr_init(&a);
+    if (r) return r;
+    r = pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    if (!r) r = pthread_cond_init(c, &a);
     pthread_condattr_destroy(&a);
+    return r;
 }
 // tx_lock is held for a whole write to the device, st_lock around every request
 // and reply, by whichever thread is asking: a telemetry thread at normal
 // priority as much as the real-time one with a slice of video. Preempted while
 // holding one, it kept the video waiting until the scheduler came back to it.
-// Inheriting, it runs at the waiter's priority until it lets go. Where the
-// kernel or the C library has no such mutex, a plain one.
-static void rt_mutex_init(pthread_mutex_t *m) {
+// Inheriting, it runs at the waiter's priority until it lets go. That is these
+// two locks: a wait on st_cond, and a socket's own locks (wm, rd, m), lend
+// nothing. Where the kernel or the C library has no such mutex, a plain one;
+// which it was is said at each connect.
+// 0: it inherits; else why not, and it is a plain one.
+static int rt_mutex_init(pthread_mutex_t *m) {
     pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    int r = pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
-    if (!r) r = pthread_mutex_init(m, &a);
+    int got = PTHREAD_PRIO_NONE, r = pthread_mutexattr_init(&a);
+    if (!r) {
+        r = pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+        if (!r) r = pthread_mutexattr_getprotocol(&a, &got);
+        if (!r && got != PTHREAD_PRIO_INHERIT) r = ENOTSUP;
+        if (!r) r = pthread_mutex_init(m, &a);
+        pthread_mutexattr_destroy(&a);
+    }
     if (r) pthread_mutex_init(m, NULL);
-    pthread_mutexattr_destroy(&a);
+    return r;
 }
+static int st_cond_error, tx_lock_plain, st_lock_plain;   // what sync_init got: 0, or the error
 __attribute__((constructor)) static void sync_init(void) {
-    mono_cond_init(&st_cond);
-    rt_mutex_init(&tx_lock);
-    rt_mutex_init(&st_lock);
+    st_cond_error = mono_cond_init(&st_cond);
+    tx_lock_plain = rt_mutex_init(&tx_lock);
+    st_lock_plain = rt_mutex_init(&st_lock);
 }
 static int hello_seen;
 
@@ -638,6 +652,11 @@ API int bb_host_connect(bb_host_t **phost, const char *addr, int port) {
     chiplog_path = getenv("ARLINK_CHIPLOG");
     if (chiplog_path && chiplog_fd < 0) chiplog_open();
     if (devfd >= 0) { *phost = &the_host; return 0; }
+    if (st_cond_error) {
+        fprintf(stderr, "arlink: no condition variable on the monotonic clock (%s): not connecting\n",
+                strerror(st_cond_error));
+        return -1;
+    }
     const char *path = getenv("ARLINK_DEV");
     if (path) devfd = open(path, O_RDWR | O_CLOEXEC);
     else devfd = open_dev(&path);
@@ -701,6 +720,9 @@ API int bb_host_connect(bb_host_t **phost, const char *addr, int port) {
         usleep(2000);
     }
     LOG("connected on %s\n", path);
+    if (!tx_lock_plain && !st_lock_plain) fprintf(stderr, "arlink: the tx and state locks inherit priority\n");
+    else fprintf(stderr, "arlink: PLAIN locks, no priority inheritance: tx %s, state %s\n",
+                 tx_lock_plain ? strerror(tx_lock_plain) : "inherits", st_lock_plain ? strerror(st_lock_plain) : "inherits");
     *phost = &the_host;
     return 0;
 }
@@ -819,7 +841,11 @@ API int bb_socket_open(bb_dev_handle_t *dev, int slot, uint32_t port, uint32_t f
     struct sock *s = &socks[fd];
     *s = (struct sock){ .slot = slot, .port = port, .sfd = -1 };
     pthread_mutex_init(&s->m, NULL);
-    mono_cond_init(&s->c);
+    const int e = mono_cond_init(&s->c);
+    if (e) {
+        fprintf(stderr, "arlink: socket: no condition variable on the monotonic clock (%s)\n", strerror(e));
+        return -1;
+    }
     pthread_mutex_init(&s->rd, NULL);
     pthread_mutex_init(&s->wm, NULL);
     s->resync_hdr = UINT64_MAX;
